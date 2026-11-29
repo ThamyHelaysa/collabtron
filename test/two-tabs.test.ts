@@ -3,7 +3,6 @@ import { afterAll, beforeAll, expect, test } from "vitest";
 import type { AddressInfo } from "node:net";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { build } from "esbuild";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { startEleventy } from "../src/server/eleventy.ts";
 import type { PostCatalog } from "../src/server/post-catalog.ts";
@@ -17,8 +16,6 @@ let eleventy: Awaited<ReturnType<typeof startEleventy>>;
 let server: Awaited<ReturnType<typeof startServer>>;
 
 beforeAll(async () => {
-  // The bundle the Server serves, as `pnpm build:client` makes it.
-  await build({ entryPoints: ["src/client/main.ts"], bundle: true, format: "esm", outdir: "dist/client", logLevel: "warning" });
   const site = await makeSite({
     "lorem-ipsum": "---\ntitle: Lorem\n---\n\nIpsum\n",
     "lorem-draft": "---\ntitle: Draft\ndraft: true\n---\n\nIpsum\n",

@@ -12,7 +12,7 @@ The Server starts that dev server. `startEleventy` (`src/server/eleventy.ts`) fo
 
 `/preview/<post-id>` redirects to the Post's page from that map. Until a build has worked, it answers `503` with `Refresh: 2`, so the iframe asks again on its own.
 
-Every other path the editor does not use (`/p/`, `/api/auth`, `/preview/`, `/ws/`, `/main.js`) goes to the dev server, at the root of the Server's own origin. The site's pages use absolute URLs, and so does the reload client: it reads Server-Sent Events from `/.ba/events`. That is an HTTP response that stays open, and the proxy streams it, so the preview's cookie covers it as it covers the pages ([ADR 0010](0010-token-opens-the-socket-a-cookie-the-preview.md)). Nothing of the site upgrades to a WebSocket any more: an upgrade outside `/ws/` gets `404`. Headers are forwarded as sent, `sec-fetch-mode` included: the dev server adds its reload client only to navigations.
+Every other path the editor does not use (`/p/`, `/api/auth`, `/preview/`, `/ws/`, `/main-<hash>.js`) goes to the dev server, at the root of the Server's own origin. The site's pages use absolute URLs, and so does the reload client: it reads Server-Sent Events from `/.ba/events`. That is an HTTP response that stays open, and the proxy streams it, so the preview's cookie covers it as it covers the pages ([ADR 0010](0010-token-opens-the-socket-a-cookie-the-preview.md)). Nothing of the site upgrades to a WebSocket any more: an upgrade outside `/ws/` gets `404`. Headers are forwarded as sent, `sec-fetch-mode` included: the dev server adds its reload client only to navigations.
 
 The preview refreshes through the site's own live reload. The Server saves ([ADR 0006](0006-server-saves-never-over-outside-changes.md)), Eleventy rebuilds, and its reload client in the iframe reloads or morphs the page. An edit can also move the page, because a permalink may follow front matter (on this site, a `date` in another year). So after every build that worked, the Server sends `{ type: "preview", url }` to the Collaborators of each open Post. A client whose preview shows another path replaces the iframe with a new one at that URL. It does not just change `src`: the old page's live reload can arrive after the message, and its `location.reload()` would cancel the navigation. A Post with `draft: true` works when the site still renders drafts while serving, as this site does: its draft check only leaves them out of collections.
 
@@ -33,14 +33,14 @@ On Linux, the launcher sets Eleventy's chokidar to `usePolling`. Its native watc
 
 - The site must run Eleventy 4, an alpha today (`4.0.0-alpha.12`, Dev Server `3.0.0-alpha.17`): a site on Eleventy 3 gets no preview, and the Server does not start.
 - A site config that sets a non-loopback `host` listens there for the moment before `ready` stops it.
-- Dev Server 3 refuses a live reload whose `Host` is a domain name not in its `allowedHosts` option; `localhost` and IP addresses always pass. Dev mode sends `127.0.0.1`. Public mode (#16) sends its own domain, so the launcher will have to allow it.
+- Dev Server 3 refuses a live reload whose `Host` is a domain name not in its `allowedHosts` option; `localhost` and IP addresses always pass. Dev mode sends `127.0.0.1`. Public mode sends its own domain, so the launcher passes the hostname of `PUBLIC_URL` as `allowedHosts` ([ADR 0011](0011-public-mode-lets-only-the-proxy-in.md)).
 - A save that breaks the site's build is only reported in the terminal. Eleventy keeps serving the last page that built, and the Collaborators are not told (#38). The toolbar's empty image container is one such save today.
 - A Collaborator who follows a link inside the preview is brought back to the Post's page after the next build.
 - `watch`, `serve` and `setIncrementalBuild` are public methods of Eleventy, but they are not documented: recheck them on each Eleventy minor version.
 - `pnpm dev` builds the whole site before the preview shows, and `node --watch` restarts the Server and its Eleventy with it.
 - A site with a `pathPrefix` is not supported yet: the map's URLs lack it.
 - `POSTS_DIR` must be inside `SITE_DIR`, since the map is keyed by paths inside the site: the Server refuses to start otherwise. A Post the site does not render while serving (`permalink: false` for drafts) keeps the preview on its retry message.
-- The proxy sits at the root, so a site file at `/main.js`, `/api/auth`, `/p/…`, `/preview/…` or `/ws/…` is hidden by the editor's own. This site has none.
+- The proxy sits at the root, so a site file at `/main-<hash>.js`, `/api/auth`, `/p/…`, `/preview/…` or `/ws/…` is hidden by the editor's own. This site has none.
 - The launcher's `ready` server option is replaced if the site's config sets its own: the Server would then wait forever at start. This site sets none.
 - If the launcher dies after it served, the Server says so in the terminal and the preview answers `502` until the Server restarts.
 - New dev dependency: `@11ty/eleventy`. Seam 3 runs the launcher against a small fixture site. At run time, collabtron uses the site's own Eleventy.

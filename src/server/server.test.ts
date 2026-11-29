@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -69,6 +70,22 @@ test("serves the editor page for a Post in the Post Catalog", async () => {
   expect(await res.text()).toContain('<div id="editor">');
 });
 
+test("the editor's script is named by its content, so a caching proxy never serves an old one, and the page that names it is asked for again", async () => {
+  const page = await fetch(`${base}/p/lorem-ipsum`);
+  const path = (await page.text()).match(/<script type="module" src="([^"]+)">/)![1];
+  const js = await readFile(new URL("../../dist/client/main.js", import.meta.url));
+
+  expect(page.headers.get("cache-control")).toBe("no-cache");
+  expect(path).toBe(`/main-${createHash("sha256").update(js).digest("hex").slice(0, 16)}.js`);
+  const script = await fetch(`${base}${path}`);
+  expect(script.status).toBe(200);
+  expect(script.headers.get("cache-control")).toContain("immutable");
+  expect(Buffer.from(await script.arrayBuffer()).equals(js)).toBe(true);
+  // Another build's name: gone. The old fixed name is a site path now, behind the cookie.
+  expect((await fetch(`${base}/main-0123456789abcdef.js`)).status).toBe(404);
+  expect((await fetch(`${base}/main.js`)).status).toBe(403);
+});
+
 test("Post Catalog refuses a Post ID that is not a plain folder name", async () => {
   await expect(createPostCatalog(postsDir, ["../lorem-ipsum"])).rejects.toThrow();
   await expect(createPostCatalog(postsDir, ["lorem-ipsum/"])).rejects.toThrow();
@@ -119,6 +136,8 @@ test("a path the editor does not use is the site's own, from its Eleventy dev se
   expect(res.status).toBe(200);
   expect(res.headers.get("x-site")).toBe("yes");
   expect(await res.text()).toBe("site page GET /blog/2026/lorem-ipsum/?x=1");
+  // A caching proxy in front must not keep it: it would serve it to anyone, without the cookie.
+  expect(res.headers.get("cache-control")).toBe("private, no-cache");
 });
 
 test("the site's live reload reaches the tab as its dev server sends it, not when the stream ends", async () => {
