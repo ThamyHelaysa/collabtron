@@ -115,7 +115,7 @@ let view: EditorView | undefined;
 const storageKey = `collabtron.post.${postId}`;
 const { push } = syncWithAuthority({
   connect() {
-    const socket = new WebSocket(`ws://${location.host}/ws/${encodeURIComponent(postId)}`);
+    const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${encodeURIComponent(postId)}`);
     // The Server reports every save it makes for this Post, and one that failed to whoever joins after.
     socket.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);

@@ -1,8 +1,9 @@
 import { createServer, request } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { pipeline } from "node:stream";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 import { colors, displayName } from "../shared/collaborator.ts";
 import { parse, serialize } from "../shared/markdown.ts";
@@ -13,7 +14,8 @@ import { createPostSaver, type PostSaver } from "./post-saver.ts";
 
 const clientDir = new URL("../../dist/client/", import.meta.url);
 
-const page = `<!doctype html>
+// `script`: the editor's script, named by its content.
+const page = (script: string) => `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -64,12 +66,22 @@ const page = `<!doctype html>
 </div>
   <iframe id="preview" title="The Post with the site layout"></iframe>
 </div>
-  <script type="module" src="/main.js"></script>
+  <script type="module" src="${script}"></script>
 </body>
 </html>
 `;
 
 const maxMessage = 4 * 1024 * 1024; // bytes
+
+// Named by its content, so a caching proxy in front never serves an old build (ADR 0011). Read at each request: a rebuild needs no restart.
+async function clientScript() {
+  try {
+    const js = await readFile(new URL("main.js", clientDir));
+    return { js, path: `/main-${createHash("sha256").update(js).digest("hex").slice(0, 16)}.js` };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
 
 // In constant time, so how long a refusal takes tells nothing of the secret.
 function matchesSecret(value: unknown, secret: string) {
@@ -92,10 +104,13 @@ export async function startServer({
   saveEveryMs = 10_000,
   authWithinMs = 10_000,
   eleventy,
+  tls,
 }: {
   host: string;
   port: number;
   catalog: PostCatalog;
+  // Public mode: HTTPS, and only connections with a client certificate from the fronting proxy's CA (ADR 0011).
+  tls?: { cert: Buffer; key: Buffer; ca: Buffer };
   // The site's own Eleventy dev server: every path the editor does not use is proxied to `url`,
   // and `page` says where it put a Post file (ADR 0009).
   eleventy?: { url: string; pageUrl(file: string): string | undefined; onBuild(listener: () => void): void };
@@ -109,6 +124,9 @@ export async function startServer({
   // The preview's cookie: a secret of its own, so the token never travels with the site's pages.
   const previewKey = randomBytes(32).toString("base64url");
   const hasPreviewCookie = (req: IncomingMessage) => matchesSecret(req.headers.cookie?.match(/(?:^|;\s*)__Host-collabtron=([^;]*)/)?.[1], previewKey);
+  // Behind the proxy every connection is the proxy's; its client certificate proves it, so the last address it appended is the visitor's (ADR 0011).
+  const visitor = (req: IncomingMessage) => (tls ? req.headersDistinct["x-forwarded-for"]?.join(",").split(",").at(-1)?.trim() : req.socket.remoteAddress) || "-";
+  const log = (req: IncomingMessage, what: string) => console.log(`${new Date().toISOString()} ${visitor(req)} ${what}`);
   // One Authority per open Post, loaded from the Post file when its first Collaborator joins.
   // Joining never waits between finding a loaded session here and entering it, so an ended one is never entered.
   const editingSessions = new Map<string, Promise<EditingSession>>();
@@ -241,25 +259,31 @@ export async function startServer({
     for (const socket of wss.clients) if (socket.readyState === socket.OPEN) socket.send('{"type":"heartbeat"}');
   }, heartbeatMs);
 
-  const server = createServer((req, res) => {
+  const respond = (req: IncomingMessage, res: ServerResponse) => {
     handle(req, res).catch((err) => {
       console.error(err);
       if (!res.headersSent) res.writeHead(500).end("server error");
     });
-  });
+  };
+  // `rejectUnauthorized`: a connection without the proxy's certificate ends in the TLS handshake, before any request is read.
+  const server = tls ? createTlsServer({ ...tls, requestCert: true, rejectUnauthorized: true }, respond) : createServer(respond);
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     if (req.url === "/api/auth") {
       if (req.method !== "POST") res.writeHead(405).end();
       // The editor page sends the token from its Share Link; the cookie opens the preview and the site's pages (ADR 0010).
       // `__Host-`: the browser refuses a cookie of that name set with another Path or a Domain, as a page on another port could.
-      else if (!matchesSecret(req.headers.authorization, `Bearer ${token}`)) res.writeHead(403).end("not this Server's Share Link");
+      else if (!matchesSecret(req.headers.authorization, `Bearer ${token}`)) {
+        log(req, "refused: not this Server's Share Link");
+        res.writeHead(403).end("not this Server's Share Link");
+      }
       else res.writeHead(204, { "set-cookie": `__Host-collabtron=${previewKey}; Path=/; HttpOnly; Secure; SameSite=Strict` }).end();
       return;
     }
     const route = req.url?.match(/^\/(p|preview)\/([^/?#]+)$/);
+    const isScript = /^\/main-\w+\.js$/.test(req.url ?? "");
     // The editor page and its script hold nothing of the Post: the Share Link's token, in the fragment, is for the page alone.
-    if (route?.[1] !== "p" && req.url !== "/main.js" && !hasPreviewCookie(req)) {
+    if (route?.[1] !== "p" && !isScript && !hasPreviewCookie(req)) {
       // Seen in the preview only when the browser dropped the cookie: Safari keeps no `Secure` cookie over plain HTTP (ADR 0010).
       res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }).end("Only for a Collaborator: open the Share Link. Opened it already? This browser kept no cookie for the preview: over plain HTTP (dev mode), Safari keeps none, Chrome does.");
       return;
@@ -271,7 +295,10 @@ export async function startServer({
         return;
       }
       if (route[1] === "p" && req.method === "GET") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page);
+        const script = await clientScript();
+        // `no-cache`: the page names the current script, so a cache must ask again.
+        if (script) res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" }).end(page(script.path));
+        else res.writeHead(500).end("client bundle missing: run pnpm build:client");
       } else if (route[1] === "preview" && req.method === "GET") {
         const pageUrl = eleventy?.pageUrl(post.file);
         // A header takes ASCII only; a permalink need not be.
@@ -283,14 +310,11 @@ export async function startServer({
       }
       return;
     }
-    if (req.url === "/main.js") {
-      try {
-        const js = await readFile(new URL("main.js", clientDir));
-        res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }).end(js);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-        res.writeHead(404).end("client bundle missing: run pnpm build:client");
-      }
+    if (isScript) {
+      const script = await clientScript();
+      if (script && script.path === req.url) res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=31536000, immutable" }).end(script.js);
+      // An older build's name: reloading its page gets the current one.
+      else res.writeHead(404).end();
       return;
     }
     if (!eleventy) {
@@ -299,7 +323,8 @@ export async function startServer({
     }
     // At the root, not under a prefix: the site's pages use absolute URLs.
     const site = request(new URL(req.url!, eleventy.url), { method: req.method, headers: req.headers }, (answer) => {
-      res.writeHead(answer.statusCode!, answer.headers);
+      // `private`: a caching proxy in front would serve the site's files to anyone, past the preview's cookie (ADR 0011).
+      res.writeHead(answer.statusCode!, { ...answer.headers, "cache-control": "private, no-cache" });
       // Either side closing early closes the other: a reset page ends, a closed tab frees the dev server.
       pipeline(answer, res, () => {});
     });
@@ -326,8 +351,13 @@ export async function startServer({
         try {
           message = JSON.parse(data.toString());
         } catch {}
-        if (message?.type === "auth" && matchesSecret(message.token, token)) void join(ws, post);
-        else ws.close(4003, "not this Server's Share Link");
+        if (message?.type === "auth" && matchesSecret(message.token, token)) {
+          log(req, `joined ${post.id}`);
+          void join(ws, post);
+        } else {
+          log(req, "refused: not this Server's Share Link");
+          ws.close(4003, "not this Server's Share Link");
+        }
       });
     });
   });

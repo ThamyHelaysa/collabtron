@@ -29,6 +29,8 @@ const eleventy = new Eleventy(undefined, undefined, {
     // Only once the build is done, and never for one that failed: the Server opens only pages that were written.
     eleventyConfig.on("eleventy.after", () => send({ type: "contentMap", inputPathToUrl }));
     eleventyConfig.setServerOptions({
+      // Public mode's domain: Dev Server 3 refuses a live reload to any other (ADR 0009).
+      allowedHosts: process.argv.slice(2),
       ready(server: { listenHost?: string; getServerUrl(host: string): string }) {
         // The site's config may set another host, or another server module: the drafts stay off the network either way.
         if (!/^(127\.|::1$|localhost$)/.test(server.listenHost ?? "")) {

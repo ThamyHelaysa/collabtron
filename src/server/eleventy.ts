@@ -8,11 +8,12 @@ export type LauncherMessage = { type: "ready"; url: string } | { type: "contentM
 
 // Starts the site's own Eleventy dev server and learns, from Eleventy itself, the URL each Post file renders to (ADR 0009).
 // Resolves once it serves, before the first build is done: until a build works, `pageUrl` knows no Post.
-export function startEleventy(siteDir: string) {
+// `allowedHosts`: the domain names its live reload accepts, besides IP addresses and `localhost`.
+export function startEleventy(siteDir: string, allowedHosts: string[] = []) {
   let inputPathToUrl: Record<string, string[]> = {};
   const builtListeners = new Set<() => void>();
   let closed = false;
-  const child = fork(new URL("./eleventy-launcher.ts", import.meta.url), {
+  const child = fork(new URL("./eleventy-launcher.ts", import.meta.url), allowedHosts, {
     cwd: siteDir,
     // Never the Server's own flags (`--watch`, `--env-file`). A TypeScript config needs the site's own loader:
     // plain Node cannot load every one (docs/research/eleventy-page-url.md).
